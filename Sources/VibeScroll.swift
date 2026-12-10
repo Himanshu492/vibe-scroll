@@ -5,7 +5,7 @@ import SwiftUI
 // Vibe Scroll: opens Instagram while an AI coding tool is working on your
 // prompt and closes it (returning you to the tool) when it finishes or needs you.
 //
-// Claude Code and Grok CLI hooks append lines of the form
+// Claude Code, Grok CLI and Codex hooks append lines of the form
 // "<event> <tool> <session-id>" to ~/.vibescroll/events.log (see the hook
 // script in HookInstaller). Events:
 //   start  - prompt submitted
@@ -22,6 +22,7 @@ enum Tool: String, CaseIterable, Identifiable {
     case claudeCode = "claude-code"
     case claudeDesktop = "claude-desktop"
     case grok = "grok"
+    case codex = "codex"
 
     var id: String { rawValue }
 
@@ -30,6 +31,7 @@ enum Tool: String, CaseIterable, Identifiable {
         case .claudeCode: "Claude Code"
         case .claudeDesktop: "Claude Desktop"
         case .grok: "Grok"
+        case .codex: "ChatGPT Codex"
         }
     }
 
@@ -38,6 +40,7 @@ enum Tool: String, CaseIterable, Identifiable {
         case .claudeCode: "Terminal"
         case .claudeDesktop: "Code tab"
         case .grok: "Grok CLI"
+        case .codex: "Coding agent"
         }
     }
 
@@ -50,6 +53,8 @@ enum Tool: String, CaseIterable, Identifiable {
             return NSWorkspace.shared.urlForApplication(withBundleIdentifier: claudeDesktopBundleID) != nil
         case .grok:
             return fm.fileExists(atPath: home.appendingPathComponent(".grok").path)
+        case .codex:
+            return fm.fileExists(atPath: home.appendingPathComponent(".codex").path)
         }
     }
 
@@ -271,8 +276,8 @@ final class Controller: ObservableObject {
 enum HookInstaller {
     private static let script = #"""
     #!/bin/bash
-    # Hook for Vibe Scroll. Usage: hook.sh <start|pause|resume|stop>
-    # Called by Claude Code and Grok CLI hooks. Appends "<event> <tool> <session-id>"
+    # Hook for Vibe Scroll. Usage: hook.sh <start|pause|resume|stop> [codex]
+    # Called by Claude Code, Grok CLI and Codex hooks. Appends "<event> <tool> <session-id>"
     # to ~/.vibescroll/events.log, which the app reads.
     # Does nothing unless the app is running with the toggle on.
     D="$HOME/.vibescroll"
@@ -282,6 +287,8 @@ enum HookInstaller {
     case "$input" in *'"agent_id"'* | *'"subagentType"'*) exit 0 ;; esac
     if [ -n "${GROK_HOOK_EVENT:-}" ]; then
         tool=grok
+    elif [ "${2:-}" = "codex" ]; then
+        tool=codex
     elif [ "${CLAUDE_CODE_ENTRYPOINT:-}" = "claude-desktop" ]; then
         tool=claude-desktop
     else
@@ -304,6 +311,16 @@ enum HookInstaller {
         ("SessionEnd", nil, "stop"),
     ]
 
+    /// OpenAI Codex uses the same file shape with its own event list.
+    private static let codexWanted: [(String, String?, String)] = [
+        ("UserPromptSubmit", nil, "start"),
+        ("PostToolUse", nil, "resume"),
+        ("PermissionRequest", nil, "pause"),
+        ("Stop", nil, "stop"),
+        ("Interrupt", nil, "stop"),
+        ("SessionEnd", nil, "stop"),
+    ]
+
     static func install(into dir: URL) {
         let fm = FileManager.default
         let scriptURL = dir.appendingPathComponent("hook.sh")
@@ -313,10 +330,17 @@ enum HookInstaller {
         try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
 
         installGrokHooks()
+        mergeHooks(into: home.appendingPathComponent(".claude/settings.json"), wanted: wanted, suffix: "")
+        // Codex cannot be told apart by environment, so its commands name it.
+        mergeHooks(into: home.appendingPathComponent(".codex/hooks.json"), wanted: codexWanted, suffix: " codex")
+    }
 
-        let claudeDir = fm.homeDirectoryForCurrentUser.appendingPathComponent(".claude")
-        guard fm.fileExists(atPath: claudeDir.path) else { return }  // Claude Code not installed
-        let settingsURL = claudeDir.appendingPathComponent("settings.json")
+    /// Adds our hook commands to a Claude-style hooks file, leaving everything
+    /// else in it alone. Skipped when the tool's folder does not exist.
+    private static func mergeHooks(into settingsURL: URL, wanted: [(String, String?, String)], suffix: String) {
+        let fm = FileManager.default
+        let toolDir = settingsURL.deletingLastPathComponent()
+        guard fm.fileExists(atPath: toolDir.path) else { return }  // tool not installed
 
         var root: [String: Any] = [:]
         let existed = fm.fileExists(atPath: settingsURL.path)
@@ -344,7 +368,7 @@ enum HookInstaller {
             }
             if present { continue }
             var group: [String: Any] = [
-                "hooks": [["type": "command", "command": "\"$HOME/.vibescroll/hook.sh\" \(argument)"]]
+                "hooks": [["type": "command", "command": "\"$HOME/.vibescroll/hook.sh\" \(argument)\(suffix)"]]
             ]
             if let matcher { group["matcher"] = matcher }
             groups.append(group)
@@ -353,7 +377,7 @@ enum HookInstaller {
         }
         guard changed else { return }
 
-        let backupURL = claudeDir.appendingPathComponent("settings.json.vibescroll-backup")
+        let backupURL = toolDir.appendingPathComponent(settingsURL.lastPathComponent + ".vibescroll-backup")
         if existed, !fm.fileExists(atPath: backupURL.path) {
             try? fm.copyItem(at: settingsURL, to: backupURL)
         }
@@ -406,7 +430,11 @@ enum HookInstaller {
         try? fm.removeItem(at: home.appendingPathComponent(".vibescroll"))
         UserDefaults.standard.removePersistentDomain(forName: Bundle.main.bundleIdentifier ?? "com.vibescroll.app")
 
-        let settingsURL = home.appendingPathComponent(".claude/settings.json")
+        stripHooks(from: home.appendingPathComponent(".claude/settings.json"))
+        stripHooks(from: home.appendingPathComponent(".codex/hooks.json"))
+    }
+
+    private static func stripHooks(from settingsURL: URL) {
         guard let data = try? Data(contentsOf: settingsURL),
               var root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               var hooks = root["hooks"] as? [String: Any] else { return }
