@@ -6,7 +6,7 @@ import SwiftUI
 // prompt and closes it (returning you to the tool) when it finishes or needs you.
 //
 // Claude Code, Grok CLI and Codex hooks append lines of the form
-// "<event> <tool> <session-id>" to ~/.vibescroll/events.log (see the hook
+// "<event> <tool> <app-bundle-id> <session-id>" to ~/.vibescroll/events.log (see the hook
 // script in HookInstaller). Events:
 //   start  - prompt submitted
 //   pause  - the tool needs approval / is asking a question
@@ -77,6 +77,12 @@ final class Controller: ObservableObject {
         }
     }
 
+    /// When on, every prompt takes you to Instagram, even if you had come back
+    /// while an earlier prompt was still running.
+    @Published var reopenEveryPrompt: Bool {
+        didSet { UserDefaults.standard.set(reopenEveryPrompt, forKey: "reopenEveryPrompt") }
+    }
+
     /// Tools the user has switched off.
     @Published private(set) var disabledTools: Set<Tool> = []
     /// The tool Instagram is currently open for, if any.
@@ -95,8 +101,9 @@ final class Controller: ObservableObject {
 
     /// `preview` builds a controller with no side effects, for rendering the panel.
     init(preview: Bool = false) {
-        UserDefaults.standard.register(defaults: ["enabled": true])
+        UserDefaults.standard.register(defaults: ["enabled": true, "reopenEveryPrompt": true])
         enabled = UserDefaults.standard.bool(forKey: "enabled")
+        reopenEveryPrompt = UserDefaults.standard.bool(forKey: "reopenEveryPrompt")
         installedTools = Set(Tool.allCases.filter(\.isInstalled))
         disabledTools = Set(Tool.allCases.filter {
             UserDefaults.standard.object(forKey: $0.defaultsKey) as? Bool == false
@@ -177,11 +184,11 @@ final class Controller: ObservableObject {
         let complete = text[...lastNewline]
         offset += UInt64(complete.utf8.count)
 
-        // Each line is "<event> <tool> <session-id>".
+        // Each line is "<event> <tool> <app-bundle-id> <session-id>".
         for line in complete.split(separator: "\n") {
-            let parts = line.split(separator: " ", maxSplits: 2).map(String.init)
-            guard parts.count >= 2, let tool = Tool(rawValue: parts[1]) else { continue }
-            handle(event: parts[0], tool: tool, session: parts.count > 2 ? parts[2] : "unknown")
+            let parts = line.split(separator: " ", maxSplits: 3).map(String.init)
+            guard parts.count == 4, let tool = Tool(rawValue: parts[1]) else { continue }
+            handle(event: parts[0], tool: tool, app: parts[2], session: parts[3])
         }
         if offset > 1_000_000 {  // keep the log from growing forever
             FileManager.default.createFile(atPath: logURL.path, contents: Data())
@@ -189,27 +196,27 @@ final class Controller: ObservableObject {
         }
     }
 
-    private func handle(event: String, tool: Tool, session: String) {
+    private func handle(event: String, tool: Tool, app: String, session: String) {
         guard enabled, isOn(tool) else { return }
         let key = "\(tool.rawValue) \(session)"
         switch event {
         case "start":
             sessions[key] = .running
-            openInstagram(for: tool)
+            openInstagram(for: tool, evenIfAlreadyOpen: reopenEveryPrompt)
         case "resume":
             // Only reopen if this session was the one waiting on the user.
             if sessions[key] == .waiting {
                 sessions[key] = .running
-                openInstagram(for: tool)
+                openInstagram(for: tool, evenIfAlreadyOpen: false)
             }
         case "pause":
             if sessions[key] == .running {
                 sessions[key] = .waiting
-                closeAndReturn()
+                closeAndReturn(to: app)
             }
         case "stop":
             if sessions.removeValue(forKey: key) != nil {
-                closeAndReturn()
+                closeAndReturn(to: app)
             }
         default:
             break
@@ -219,25 +226,48 @@ final class Controller: ObservableObject {
     // MARK: Browser
 
     private var browserURL: URL? { NSWorkspace.shared.urlForApplication(toOpen: instagramURL) }
+    private var browserID: String? { browserURL.flatMap { Bundle(url: $0)?.bundleIdentifier } }
 
-    private func openInstagram(for tool: Tool) {
-        guard scrollingFor == nil else { return }
-        let browserID = browserURL.flatMap { Bundle(url: $0)?.bundleIdentifier }
-        if let front = NSWorkspace.shared.frontmostApplication,
-           front.bundleIdentifier != browserID,
-           front.bundleIdentifier != Bundle.main.bundleIdentifier,
-           let url = front.bundleURL {
-            returnAppURL = url
+    private func openInstagram(for tool: Tool, evenIfAlreadyOpen: Bool) {
+        if scrollingFor == nil {
+            if let front = NSWorkspace.shared.frontmostApplication,
+               front.bundleIdentifier != browserID,
+               front.bundleIdentifier != Bundle.main.bundleIdentifier,
+               let url = front.bundleURL {
+                returnAppURL = url
+            }
+            scrollingFor = tool
+            NSWorkspace.shared.open(instagramURL)
+        } else if evenIfAlreadyOpen {
+            // Instagram was opened for an earlier prompt and the user has since
+            // wandered off. Bring the existing tab back rather than piling up tabs;
+            // if it is gone (or the browser can't be scripted), open a new one.
+            scrollingFor = tool
+            guard let browserID else { NSWorkspace.shared.open(instagramURL); return }
+            let source = Self.focusScript(browserID: browserID)
+            scriptQueue.async {
+                var error: NSDictionary?
+                let result = NSAppleScript(source: source)?.executeAndReturnError(&error)
+                if error == nil, result?.booleanValue == true { return }
+                DispatchQueue.main.async { NSWorkspace.shared.open(instagramURL) }
+            }
         }
-        scrollingFor = tool
-        NSWorkspace.shared.open(instagramURL)
     }
 
-    private func closeAndReturn() {
-        guard scrollingFor != nil else { return }
+    /// Closes Instagram if it is open and brings the AI tool's app to the front.
+    /// `appID` is the bundle id of the app the finished prompt was running in;
+    /// without one (the toggle was switched off) this only acts if Instagram is open.
+    private func closeAndReturn(to appID: String? = nil) {
+        let wasOpen = scrollingFor != nil
+        guard wasOpen || appID != nil else { return }
         scrollingFor = nil
 
-        let target = returnAppURL
+        let browserID = browserID
+        var target: URL?
+        if let appID, appID != "-", appID != browserID {
+            target = NSWorkspace.shared.urlForApplication(withBundleIdentifier: appID)
+        }
+        target = target ?? returnAppURL
             ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: claudeDesktopBundleID)
         if let target {
             let config = NSWorkspace.OpenConfiguration()
@@ -245,13 +275,39 @@ final class Controller: ObservableObject {
             NSWorkspace.shared.openApplication(at: target, configuration: config)
         }
 
-        guard let browserURL, let browserID = Bundle(url: browserURL)?.bundleIdentifier else { return }
+        guard wasOpen, let browserID else { return }
         let source = Self.closeScript(browserID: browserID)
         scriptQueue.async {
             var error: NSDictionary?
             NSAppleScript(source: source)?.executeAndReturnError(&error)
             if let error { NSLog("Vibe Scroll: close tab failed: \(error)") }
         }
+    }
+
+    /// Selects an existing Instagram tab and brings the browser forward.
+    /// Returns true if a tab was found.
+    private static func focusScript(browserID: String) -> String {
+        let select = browserID == "com.apple.Safari"
+            ? "set current tab of w to tab i of w"
+            : "set active tab index of w to i"
+        return """
+        if application id "\(browserID)" is not running then return false
+        tell application id "\(browserID)"
+            repeat with w in (every window)
+                set i to 0
+                repeat with t in (every tab of w)
+                    set i to i + 1
+                    if (URL of t) contains "instagram.com" then
+                        \(select)
+                        set index of w to 1
+                        activate
+                        return true
+                    end if
+                end repeat
+            end repeat
+        end tell
+        return false
+        """
     }
 
     private static func closeScript(browserID: String) -> String {
@@ -277,7 +333,7 @@ enum HookInstaller {
     private static let script = #"""
     #!/bin/bash
     # Hook for Vibe Scroll. Usage: hook.sh <start|pause|resume|stop> [codex]
-    # Called by Claude Code, Grok CLI and Codex hooks. Appends "<event> <tool> <session-id>"
+    # Called by Claude Code, Grok CLI and Codex hooks. Appends "<event> <tool> <app> <session-id>"
     # to ~/.vibescroll/events.log, which the app reads.
     # Does nothing unless the app is running with the toggle on.
     D="$HOME/.vibescroll"
@@ -295,7 +351,10 @@ enum HookInstaller {
         tool=claude-code
     fi
     sid=$(printf '%s' "$input" | sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
-    printf '%s %s %s\n' "$1" "$tool" "${sid:-unknown}" >> "$D/events.log"
+    # macOS passes the bundle id of the app we were launched from (the terminal,
+    # or the Claude desktop app) down to child processes.
+    app="${__CFBundleIdentifier:--}"
+    printf '%s %s %s %s\n' "$1" "$tool" "${app// /}" "${sid:-unknown}" >> "$D/events.log"
     exit 0
 
     """#
@@ -504,6 +563,30 @@ struct Panel: View {
                 ForEach(Tool.allCases) { tool in
                     ToolRow(controller: controller, tool: tool)
                 }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .disabled(!controller.enabled)
+            .opacity(controller.enabled ? 1 : 0.5)
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Every prompt opens Instagram").font(.system(size: 12))
+                    Spacer()
+                    Toggle("Every prompt opens Instagram", isOn: $controller.reopenEveryPrompt)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                        .tint(brand)
+                }
+                Text(controller.reopenEveryPrompt
+                     ? "If you come back early and send another prompt, you go to Instagram again."
+                     : "If you come back early and send another prompt, you stay where you are.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)

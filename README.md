@@ -30,7 +30,14 @@ Each one has its own switch in the menu, under the main toggle. Regular chats in
 | running again after you answer | reopens Instagram |
 | done | closes Instagram, brings you back |
 
-"Back" means whichever app you sent the prompt from, so a terminal comes back as readily as the Claude desktop app.
+"Back" means the app the prompt was running in, so a terminal comes back as readily as the Claude desktop app, even if you had wandered off to something else.
+
+### The "Every prompt opens Instagram" setting
+
+Say a prompt is still running, you come back early, and you send another prompt.
+
+- **On (default):** you go to Instagram again.
+- **Off:** you stay where you are.
 
 ## Requirements
 
@@ -48,7 +55,7 @@ If Claude Code or Grok sessions were already open when you installed, restart th
 
 - **Every Instagram tab is closed**, not only the one Vibe Scroll opened.
 - **Subagents are ignored.** Only your main session opens or closes anything.
-- **Several sessions at once:** whenever any one of them finishes or needs you, you're brought back.
+- **Several sessions at once:** whenever any one of them finishes or needs you, you're brought back to it.
 - **Toggle off means off.** The hooks stay installed but do nothing while the toggle is off or the app isn't running.
 
 ## What it changes on your Mac
