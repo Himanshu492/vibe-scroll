@@ -86,3 +86,7 @@ cd vibe-scroll
 ```
 
 The app is ad-hoc signed, not notarised. The install script handles that; if you download the zip by hand, macOS will ask you to approve it in System Settings → Privacy & Security.
+
+## Licence
+
+[MIT](LICENSE)
