@@ -1,92 +1,91 @@
-# Vibe Scroll
+# vibe scroll
 
-**Scroll while your AI works. Snap back the second it's done.**
+your ai is thinking. you were going to open instagram anyway.
 
-Vibe Scroll is a tiny macOS menu bar app. Send Claude Code, Grok or Codex a prompt and Instagram opens. When the AI finishes or needs you, the tab closes and you're back where you were.
+a mac menu bar app that opens instagram while your prompt runs, then closes it and drags you back the second the ai is done or needs you.
 
 ```bash
 curl -fsSL https://github.com/Himanshu492/vibe-scroll/raw/main/install.sh | bash
 ```
 
-That's the whole install. Look for the ∞ icon in your menu bar.
+that's the install. look for the ∞ in your menu bar.
 
-## Works with
+## works with
 
-| Tool | Where |
+| tool | where |
 | --- | --- |
-| Claude Code | terminal |
-| Claude Desktop | the Code tab |
-| Grok | the Grok CLI |
-| ChatGPT Codex | OpenAI's coding agent (not yet tested against a real Codex install) |
+| claude code | terminal |
+| claude desktop | the code tab |
+| grok | the grok cli |
+| chatgpt codex | the coding agent. untested on a real install, so good luck |
 
-Each one has its own switch in the menu, under the main toggle. Regular chats in the ChatGPT, Claude or Grok apps and websites are not supported: they give other apps no signal for when a reply starts or ends.
+each one gets its own switch. regular chat apps and websites (chatgpt, claude, grok) don't work. they don't tell anyone when a reply starts or ends, so there's nothing to hook into.
 
-## What happens
+## what it does
 
-| The AI is… | Vibe Scroll… |
+| the ai is | you get |
 | --- | --- |
-| working on your prompt | opens Instagram in your default browser |
-| asking for permission or asking you a question | closes Instagram, brings you back |
-| running again after you answer | reopens Instagram |
-| done | closes Instagram, brings you back |
+| working | instagram |
+| asking for permission or asking a question | dragged back |
+| working again after you answer | instagram again |
+| done | dragged back, tab closed |
 
-"Back" means the app the prompt was running in, so a terminal comes back as readily as the Claude desktop app, even if you had wandered off to something else.
+"back" means the app the prompt was running in. yes, even if you wandered off somewhere else.
 
-### The "Every prompt opens Instagram" setting
+## the one setting
 
-Say a prompt is still running, you come back early, and you send another prompt.
+**every prompt opens instagram.** a prompt is still running, you came back early, you send another one.
 
-- **On (default):** you go to Instagram again.
-- **Off:** you stay where you are.
+- on: back to instagram you go.
+- off: you stay put. for people with some self control.
 
-## Requirements
+## you need
 
-- macOS 13 or later, Apple silicon or Intel
-- [Claude Code](https://claude.com/claude-code), the Grok CLI or OpenAI Codex
-- Safari or a Chromium browser (Chrome, Brave, Edge, Arc) as your default. In other browsers you still get pulled back, but the tab stays open.
+- macos 13 or later
+- claude code, the grok cli, or codex
+- safari or a chromium browser (chrome, brave, edge, arc) as your default. anything else still drags you back, it just can't close the tab.
 
-## First run
+## first run
 
-The first time a prompt finishes, macOS asks whether Vibe Scroll may control your browser. Click **Allow**. That permission is how the tab gets closed.
+- macos will ask if vibe scroll can control your browser. click allow. that's how the tab gets closed.
+- restart any claude or grok sessions that were already open.
+- codex makes you approve new hooks. run `/hooks` in codex and approve the vibe scroll ones.
 
-If Claude Code or Grok sessions were already open when you installed, restart them so they pick up the hooks. Codex asks you to review and trust new hooks before it runs them: open `/hooks` in Codex and approve the Vibe Scroll entries.
+## fine print
 
-## Good to know
+- it closes every instagram tab, not just the one it opened.
+- subagents are ignored. so are headless runs like `claude -p`.
+- several chats running at once: whichever finishes or needs you first pulls you back.
+- off means off. the hooks stay installed and do nothing.
 
-- **Every Instagram tab is closed**, not only the one Vibe Scroll opened.
-- **Subagents are ignored.** Only your main session opens or closes anything.
-- **Several sessions at once:** whenever any one of them finishes or needs you, you're brought back to it.
-- **Toggle off means off.** The hooks stay installed but do nothing while the toggle is off or the app isn't running.
+## what it touches
 
-## What it changes on your Mac
+- `~/.claude/settings.json`: adds hooks. your original is saved as `settings.json.vibescroll-backup`.
+- `~/.grok/hooks/vibescroll.json` and `~/.codex/hooks.json`: same idea, only if you have those tools.
+- `~/.vibescroll/`: a small script and two log files.
+- open at login. remove it in system settings → general → login items.
 
-Nothing is hidden. On first launch the app:
+no network requests. no tracking. it has no idea what you're scrolling.
 
-- adds hooks to `~/.claude/settings.json`, after saving a copy as `settings.json.vibescroll-backup`
-- adds `~/.grok/hooks/vibescroll.json` if the Grok CLI is installed
-- adds hooks to `~/.codex/hooks.json` if Codex is installed
-- creates `~/.vibescroll/` for a small hook script and an event log
-- adds itself to Open at Login (System Settings → General → Login Items to remove)
-
-It makes no network requests of its own and collects nothing.
-
-## Uninstall
+## uninstall
 
 ```bash
 curl -fsSL https://github.com/Himanshu492/vibe-scroll/raw/main/uninstall.sh | bash
 ```
 
-Removes the app, its hooks, the login item and `~/.vibescroll`.
+removes the app, the hooks, the login item and `~/.vibescroll`. your attention span is on you.
 
-## How it works
+## how it works
 
-Claude Code [hooks](https://code.claude.com/docs/en/hooks) fire when a prompt is submitted, when a tool finishes, when Claude asks for permission, and when it stops. The Grok CLI and Codex support the same hook format. Each hook appends one line to `~/.vibescroll/events.log`. The app watches that file, opens Instagram with the system's default browser, and closes the tab with AppleScript.
+claude code, grok and codex all have hooks: scripts they run when a prompt starts, a tool finishes, permission is needed, or the turn ends. each hook writes one line to `~/.vibescroll/events.log`. the app reads that file, opens instagram in your default browser, and closes the tab with applescript.
 
-The whole app is one Swift file: [Sources/VibeScroll.swift](Sources/VibeScroll.swift).
+something acting up? `~/.vibescroll/app.log` says what it did.
 
-## Build from source
+it's one swift file: [Sources/VibeScroll.swift](Sources/VibeScroll.swift).
 
-Needs the Xcode command line tools.
+## build it yourself
+
+needs the xcode command line tools.
 
 ```bash
 git clone https://github.com/Himanshu492/vibe-scroll.git
@@ -94,8 +93,8 @@ cd vibe-scroll
 ./build.sh --install
 ```
 
-The app is ad-hoc signed, not notarised. The install script handles that; if you download the zip by hand, macOS will ask you to approve it in System Settings → Privacy & Security.
+the app is ad-hoc signed, not notarised. the install script handles that. download the zip by hand and macos will make you approve it in system settings → privacy & security.
 
-## Licence
+## licence
 
-[MIT](LICENSE)
+[mit](LICENSE). do what you want.
