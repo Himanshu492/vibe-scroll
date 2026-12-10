@@ -2,18 +2,59 @@ import AppKit
 import ServiceManagement
 import SwiftUI
 
-// Vibe Scroll: opens Instagram while a Claude Code prompt is running and
-// closes it (returning to Claude) when the prompt finishes or needs you.
+// Vibe Scroll: opens Instagram while an AI coding tool is working on your
+// prompt and closes it (returning you to the tool) when it finishes or needs you.
 //
-// Claude Code hooks append lines of the form "<event> <session-id>" to
-// ~/.vibescroll/events.log (see hook.sh). Events:
+// Claude Code and Grok CLI hooks append lines of the form
+// "<event> <tool> <session-id>" to ~/.vibescroll/events.log (see the hook
+// script in HookInstaller). Events:
 //   start  - prompt submitted
-//   pause  - Claude needs approval / is asking a question
-//   resume - a tool finished (so an approval, if any, was answered)
-//   stop   - Claude finished, or the session ended
+//   pause  - the tool needs approval / is asking a question
+//   resume - a tool call finished (so an approval, if any, was answered)
+//   stop   - the turn finished, or the session ended
 
 private let instagramURL = URL(string: "https://www.instagram.com/")!
 private let claudeDesktopBundleID = "com.anthropic.claudefordesktop"
+private let home = FileManager.default.homeDirectoryForCurrentUser
+
+/// The AI tools Vibe Scroll can watch. `rawValue` is what hook.sh writes.
+enum Tool: String, CaseIterable, Identifiable {
+    case claudeCode = "claude-code"
+    case claudeDesktop = "claude-desktop"
+    case grok = "grok"
+
+    var id: String { rawValue }
+
+    var name: String {
+        switch self {
+        case .claudeCode: "Claude Code"
+        case .claudeDesktop: "Claude Desktop"
+        case .grok: "Grok"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .claudeCode: "Terminal"
+        case .claudeDesktop: "Code tab"
+        case .grok: "Grok CLI"
+        }
+    }
+
+    var isInstalled: Bool {
+        let fm = FileManager.default
+        switch self {
+        case .claudeCode:
+            return fm.fileExists(atPath: home.appendingPathComponent(".claude").path)
+        case .claudeDesktop:
+            return NSWorkspace.shared.urlForApplication(withBundleIdentifier: claudeDesktopBundleID) != nil
+        case .grok:
+            return fm.fileExists(atPath: home.appendingPathComponent(".grok").path)
+        }
+    }
+
+    var defaultsKey: String { "tool.\(rawValue)" }
+}
 
 @MainActor
 final class Controller: ObservableObject {
@@ -31,21 +72,31 @@ final class Controller: ObservableObject {
         }
     }
 
-    private let dir = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent(".vibescroll", isDirectory: true)
+    /// Tools the user has switched off.
+    @Published private(set) var disabledTools: Set<Tool> = []
+    /// The tool Instagram is currently open for, if any.
+    @Published private(set) var scrollingFor: Tool?
+    let installedTools: Set<Tool>
+
+    private let dir = home.appendingPathComponent(".vibescroll", isDirectory: true)
     private var logURL: URL { dir.appendingPathComponent("events.log") }
     private var flagURL: URL { dir.appendingPathComponent("enabled") }
 
     private var sessions: [String: SessionState] = [:]
-    private var instagramOpen = false
     private var returnAppURL: URL?
     private var offset: UInt64 = 0
     private var timer: Timer?
     private let scriptQueue = DispatchQueue(label: "vibescroll.applescript")
 
-    init() {
+    /// `preview` builds a controller with no side effects, for rendering the panel.
+    init(preview: Bool = false) {
         UserDefaults.standard.register(defaults: ["enabled": true])
         enabled = UserDefaults.standard.bool(forKey: "enabled")
+        installedTools = Set(Tool.allCases.filter(\.isInstalled))
+        disabledTools = Set(Tool.allCases.filter {
+            UserDefaults.standard.object(forKey: $0.defaultsKey) as? Bool == false
+        })
+        guard !preview else { return }
 
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         // Start from a clean log: anything written before launch is stale.
@@ -62,6 +113,22 @@ final class Controller: ObservableObject {
         ) { [flagURL] _ in
             // With the app gone the hooks should do nothing.
             try? FileManager.default.removeItem(at: flagURL)
+        }
+    }
+
+    // MARK: Per-tool toggles
+
+    func isOn(_ tool: Tool) -> Bool { !disabledTools.contains(tool) }
+
+    func setOn(_ on: Bool, for tool: Tool) {
+        UserDefaults.standard.set(on, forKey: tool.defaultsKey)
+        if on {
+            disabledTools.remove(tool)
+        } else {
+            disabledTools.insert(tool)
+            let prefix = tool.rawValue + " "
+            sessions = sessions.filter { !$0.key.hasPrefix(prefix) }
+            if scrollingFor == tool { closeAndReturn() }
         }
     }
 
@@ -105,10 +172,11 @@ final class Controller: ObservableObject {
         let complete = text[...lastNewline]
         offset += UInt64(complete.utf8.count)
 
+        // Each line is "<event> <tool> <session-id>".
         for line in complete.split(separator: "\n") {
-            let parts = line.split(separator: " ", maxSplits: 1)
-            guard let event = parts.first else { continue }
-            handle(event: String(event), session: parts.count > 1 ? String(parts[1]) : "unknown")
+            let parts = line.split(separator: " ", maxSplits: 2).map(String.init)
+            guard parts.count >= 2, let tool = Tool(rawValue: parts[1]) else { continue }
+            handle(event: parts[0], tool: tool, session: parts.count > 2 ? parts[2] : "unknown")
         }
         if offset > 1_000_000 {  // keep the log from growing forever
             FileManager.default.createFile(atPath: logURL.path, contents: Data())
@@ -116,25 +184,26 @@ final class Controller: ObservableObject {
         }
     }
 
-    private func handle(event: String, session: String) {
-        guard enabled else { return }
+    private func handle(event: String, tool: Tool, session: String) {
+        guard enabled, isOn(tool) else { return }
+        let key = "\(tool.rawValue) \(session)"
         switch event {
         case "start":
-            sessions[session] = .running
-            openInstagram()
+            sessions[key] = .running
+            openInstagram(for: tool)
         case "resume":
             // Only reopen if this session was the one waiting on the user.
-            if sessions[session] == .waiting {
-                sessions[session] = .running
-                openInstagram()
+            if sessions[key] == .waiting {
+                sessions[key] = .running
+                openInstagram(for: tool)
             }
         case "pause":
-            if sessions[session] == .running {
-                sessions[session] = .waiting
+            if sessions[key] == .running {
+                sessions[key] = .waiting
                 closeAndReturn()
             }
         case "stop":
-            if sessions.removeValue(forKey: session) != nil {
+            if sessions.removeValue(forKey: key) != nil {
                 closeAndReturn()
             }
         default:
@@ -146,8 +215,8 @@ final class Controller: ObservableObject {
 
     private var browserURL: URL? { NSWorkspace.shared.urlForApplication(toOpen: instagramURL) }
 
-    private func openInstagram() {
-        guard !instagramOpen else { return }
+    private func openInstagram(for tool: Tool) {
+        guard scrollingFor == nil else { return }
         let browserID = browserURL.flatMap { Bundle(url: $0)?.bundleIdentifier }
         if let front = NSWorkspace.shared.frontmostApplication,
            front.bundleIdentifier != browserID,
@@ -155,13 +224,13 @@ final class Controller: ObservableObject {
            let url = front.bundleURL {
             returnAppURL = url
         }
-        instagramOpen = true
+        scrollingFor = tool
         NSWorkspace.shared.open(instagramURL)
     }
 
     private func closeAndReturn() {
-        guard instagramOpen else { return }
-        instagramOpen = false
+        guard scrollingFor != nil else { return }
+        scrollingFor = nil
 
         let target = returnAppURL
             ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: claudeDesktopBundleID)
@@ -202,16 +271,24 @@ final class Controller: ObservableObject {
 enum HookInstaller {
     private static let script = #"""
     #!/bin/bash
-    # Claude Code hook for Vibe Scroll. Usage: hook.sh <start|pause|resume|stop>
-    # Appends "<event> <session-id>" to ~/.vibescroll/events.log, which the app reads.
+    # Hook for Vibe Scroll. Usage: hook.sh <start|pause|resume|stop>
+    # Called by Claude Code and Grok CLI hooks. Appends "<event> <tool> <session-id>"
+    # to ~/.vibescroll/events.log, which the app reads.
     # Does nothing unless the app is running with the toggle on.
     D="$HOME/.vibescroll"
     [ -f "$D/enabled" ] || exit 0
     input=$(cat)
-    # Ignore tool calls made by subagents; only the main session counts.
-    case "$input" in *'"agent_id"'*) exit 0 ;; esac
+    # Ignore subagents; only the main session counts.
+    case "$input" in *'"agent_id"'* | *'"subagentType"'*) exit 0 ;; esac
+    if [ -n "${GROK_HOOK_EVENT:-}" ]; then
+        tool=grok
+    elif [ "${CLAUDE_CODE_ENTRYPOINT:-}" = "claude-desktop" ]; then
+        tool=claude-desktop
+    else
+        tool=claude-code
+    fi
     sid=$(printf '%s' "$input" | sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
-    printf '%s %s\n' "$1" "${sid:-unknown}" >> "$D/events.log"
+    printf '%s %s %s\n' "$1" "$tool" "${sid:-unknown}" >> "$D/events.log"
     exit 0
 
     """#
@@ -234,6 +311,8 @@ enum HookInstaller {
             try? script.write(to: scriptURL, atomically: true, encoding: .utf8)
         }
         try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+
+        installGrokHooks()
 
         let claudeDir = fm.homeDirectoryForCurrentUser.appendingPathComponent(".claude")
         guard fm.fileExists(atPath: claudeDir.path) else { return }  // Claude Code not installed
@@ -285,11 +364,45 @@ enum HookInstaller {
         try? data.write(to: settingsURL, options: .atomic)
     }
 
+    private static var grokHooksURL: URL {
+        home.appendingPathComponent(".grok/hooks/vibescroll.json")
+    }
+
+    /// Grok CLI uses the same hook format as Claude Code. It also reads
+    /// ~/.claude/settings.json and runs an identical command only once, so this
+    /// file matters mostly when Claude Code is not installed.
+    private static func installGrokHooks() {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: home.appendingPathComponent(".grok").path) else { return }
+        func group(_ argument: String, matcher: String? = nil) -> [[String: Any]] {
+            var group: [String: Any] = [
+                "hooks": [["type": "command", "command": "\"$HOME/.vibescroll/hook.sh\" \(argument)"]]
+            ]
+            if let matcher { group["matcher"] = matcher }
+            return [group]
+        }
+        let hooks: [String: Any] = [
+            "UserPromptSubmit": group("start"),
+            "PostToolUse": group("resume"),
+            "Notification": group("pause", matcher: "permission_prompt"),
+            "Stop": group("stop"),
+            "StopCancelled": group("stop"),
+            "StopFailure": group("stop"),
+            "SessionEnd": group("stop"),
+        ]
+        guard let data = try? JSONSerialization.data(
+            withJSONObject: ["hooks": hooks], options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        ) else { return }
+        if (try? Data(contentsOf: grokHooksURL)) == data { return }
+        try? fm.createDirectory(at: grokHooksURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: grokHooksURL, options: .atomic)
+    }
+
     /// Removes everything `install` added, plus the login item and state folder.
     static func uninstall() {
         let fm = FileManager.default
-        let home = fm.homeDirectoryForCurrentUser
         try? SMAppService.mainApp.unregister()
+        try? fm.removeItem(at: grokHooksURL)
         try? fm.removeItem(at: home.appendingPathComponent(".vibescroll"))
         UserDefaults.standard.removePersistentDomain(forName: Bundle.main.bundleIdentifier ?? "com.vibescroll.app")
 
@@ -318,27 +431,130 @@ enum HookInstaller {
     }
 }
 
-struct TogglePanel: View {
+private let brand = Color(red: 0.88, green: 0.19, blue: 0.42)
+
+struct Panel: View {
     @ObservedObject var controller: Controller
 
+    private var status: String {
+        if !controller.enabled { return "Off" }
+        if let tool = controller.scrollingFor { return "Scrolling while \(tool.name) works" }
+        return "Waiting for a prompt"
+    }
+
     var body: some View {
-        Toggle("Vibe Scroll", isOn: $controller.enabled)
-            .toggleStyle(.switch)
-            .font(.headline)
-            .padding(.horizontal, 16)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: "infinity")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 30, height: 30)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(controller.enabled ? AnyShapeStyle(brand.gradient) : AnyShapeStyle(.tertiary))
+                    )
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Vibe Scroll").font(.system(size: 13, weight: .semibold))
+                    Text(status).font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                Toggle("Vibe Scroll", isOn: $controller.enabled)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .tint(brand)
+            }
+            .padding(.horizontal, 14)
             .padding(.vertical, 12)
-            .frame(width: 200)
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("SCROLL WHILE THESE WORK")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.tertiary)
+                    .padding(.bottom, 4)
+                ForEach(Tool.allCases) { tool in
+                    ToolRow(controller: controller, tool: tool)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .disabled(!controller.enabled)
+            .opacity(controller.enabled ? 1 : 0.5)
+
+            Divider()
+
+            HStack {
+                Spacer()
+                Button("Quit") { NSApplication.shared.terminate(nil) }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+        }
+        .frame(width: 270)
+    }
+}
+
+struct ToolRow: View {
+    @ObservedObject var controller: Controller
+    let tool: Tool
+
+    var body: some View {
+        let installed = controller.installedTools.contains(tool)
+        HStack {
+            Text(tool.name).font(.system(size: 12))
+            Text(installed ? tool.detail : "Not installed")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            Spacer()
+            Toggle(tool.name, isOn: Binding(
+                get: { installed && controller.isOn(tool) },
+                set: { controller.setOn($0, for: tool) }
+            ))
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .controlSize(.mini)
+            .tint(brand)
+            .disabled(!installed)
+        }
+        .frame(height: 24)
     }
 }
 
 @main
 enum Main {
+    @MainActor
     static func main() {
-        if CommandLine.arguments.contains("--uninstall") {
+        let arguments = CommandLine.arguments
+        if arguments.contains("--uninstall") {
             HookInstaller.uninstall()
             return
         }
+        // Developer aid: render the panel to a PNG without launching the app.
+        if let index = arguments.firstIndex(of: "--snapshot"), arguments.count > index + 1 {
+            snapshot(to: URL(fileURLWithPath: arguments[index + 1]))
+            return
+        }
         VibeScrollApp.main()
+    }
+
+    @MainActor
+    private static func snapshot(to url: URL) {
+        _ = NSApplication.shared
+        let host = NSHostingView(rootView: Panel(controller: Controller(preview: true))
+            .background(Color(nsColor: .windowBackgroundColor)))
+        let size = host.fittingSize
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
+        host.cacheDisplay(in: host.bounds, to: rep)
+        try? rep.representation(using: .png, properties: [:])?.write(to: url)
     }
 }
 
@@ -347,7 +563,7 @@ struct VibeScrollApp: App {
 
     var body: some Scene {
         MenuBarExtra {
-            TogglePanel(controller: controller)
+            Panel(controller: controller)
         } label: {
             Image(systemName: controller.enabled ? "infinity.circle.fill" : "infinity.circle")
         }

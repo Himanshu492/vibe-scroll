@@ -1,8 +1,8 @@
 # Vibe Scroll
 
-**Scroll while Claude works. Snap back the second it's done.**
+**Scroll while your AI works. Snap back the second it's done.**
 
-Vibe Scroll is a one-toggle macOS menu bar app. Send Claude Code a prompt and Instagram opens. When Claude finishes or needs you, the tab closes and you're back in Claude.
+Vibe Scroll is a tiny macOS menu bar app. Send Claude Code or Grok a prompt and Instagram opens. When the AI finishes or needs you, the tab closes and you're back where you were.
 
 ```bash
 curl -fsSL https://github.com/Himanshu492/vibe-scroll/raw/main/install.sh | bash
@@ -10,28 +10,38 @@ curl -fsSL https://github.com/Himanshu492/vibe-scroll/raw/main/install.sh | bash
 
 That's the whole install. Look for the ∞ icon in your menu bar.
 
+## Works with
+
+| Tool | Where |
+| --- | --- |
+| Claude Code | terminal |
+| Claude Desktop | the Code tab |
+| Grok | the Grok CLI |
+
+Each one has its own switch in the menu, under the main toggle. Regular chats in the Claude or Grok apps and websites are not supported: they give other apps no signal for when a reply starts or ends.
+
 ## What happens
 
-| Claude Code is… | Vibe Scroll… |
+| The AI is… | Vibe Scroll… |
 | --- | --- |
 | working on your prompt | opens Instagram in your default browser |
-| asking for permission or asking you a question | closes Instagram, brings Claude back |
+| asking for permission or asking you a question | closes Instagram, brings you back |
 | running again after you answer | reopens Instagram |
-| done | closes Instagram, brings Claude back |
+| done | closes Instagram, brings you back |
 
-It works with Claude Code in the terminal and in the Code tab of the Claude desktop app. "Claude" here means whichever app you sent the prompt from, so a terminal comes back as readily as the desktop app.
+"Back" means whichever app you sent the prompt from, so a terminal comes back as readily as the Claude desktop app.
 
 ## Requirements
 
 - macOS 13 or later, Apple silicon or Intel
-- [Claude Code](https://claude.com/claude-code)
-- Safari or a Chromium browser (Chrome, Brave, Edge, Arc) as your default. In other browsers you still get pulled back to Claude, but the tab stays open.
+- [Claude Code](https://claude.com/claude-code) or the Grok CLI
+- Safari or a Chromium browser (Chrome, Brave, Edge, Arc) as your default. In other browsers you still get pulled back, but the tab stays open.
 
 ## First run
 
 The first time a prompt finishes, macOS asks whether Vibe Scroll may control your browser. Click **Allow**. That permission is how the tab gets closed.
 
-If Claude Code sessions were already open when you installed, restart them so they pick up the hooks.
+If Claude Code or Grok sessions were already open when you installed, restart them so they pick up the hooks.
 
 ## Good to know
 
@@ -45,6 +55,7 @@ If Claude Code sessions were already open when you installed, restart them so th
 Nothing is hidden. On first launch the app:
 
 - adds hooks to `~/.claude/settings.json`, after saving a copy as `settings.json.vibescroll-backup`
+- adds `~/.grok/hooks/vibescroll.json` if the Grok CLI is installed
 - creates `~/.vibescroll/` for a small hook script and an event log
 - adds itself to Open at Login (System Settings → General → Login Items to remove)
 
@@ -60,7 +71,7 @@ Removes the app, its hooks, the login item and `~/.vibescroll`.
 
 ## How it works
 
-Claude Code [hooks](https://code.claude.com/docs/en/hooks) fire when a prompt is submitted, when a tool finishes, when Claude asks for permission, and when it stops. Each hook appends one line to `~/.vibescroll/events.log`. The app watches that file, opens Instagram with the system's default browser, and closes the tab with AppleScript.
+Claude Code [hooks](https://code.claude.com/docs/en/hooks) fire when a prompt is submitted, when a tool finishes, when Claude asks for permission, and when it stops. The Grok CLI supports the same hook format. Each hook appends one line to `~/.vibescroll/events.log`. The app watches that file, opens Instagram with the system's default browser, and closes the tab with AppleScript.
 
 The whole app is one Swift file: [Sources/VibeScroll.swift](Sources/VibeScroll.swift).
 
