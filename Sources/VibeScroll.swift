@@ -2,7 +2,7 @@ import AppKit
 import ServiceManagement
 import SwiftUI
 
-// Vibe Scroll: opens Instagram while an AI coding tool is working on your
+// Vibe Scroll: opens Instagram or YouTube Shorts while an AI coding tool is working on your
 // prompt and closes it (returning you to the tool) when it finishes or needs you.
 //
 // Claude Code, Grok CLI and Codex hooks append lines of the form
@@ -13,7 +13,36 @@ import SwiftUI
 //   resume - a tool call finished (so an approval, if any, was answered)
 //   stop   - the turn finished, or the session ended
 
-private let instagramURL = URL(string: "https://www.instagram.com/")!
+/// Where you scroll. `match` picks out its tabs when closing them; YouTube
+/// only matches Shorts, so a video or music tab you had open is left alone.
+enum Site: String, CaseIterable, Identifiable {
+    case instagram
+    case youtube
+
+    var id: String { rawValue }
+
+    var name: String {
+        switch self {
+        case .instagram: "Instagram"
+        case .youtube: "YouTube"
+        }
+    }
+
+    var url: URL {
+        switch self {
+        case .instagram: URL(string: "https://www.instagram.com/")!
+        case .youtube: URL(string: "https://www.youtube.com/shorts/")!
+        }
+    }
+
+    var match: String {
+        switch self {
+        case .instagram: "instagram.com"
+        case .youtube: "youtube.com/shorts"
+        }
+    }
+}
+
 private let claudeDesktopBundleID = "com.anthropic.claudefordesktop"
 private let home = FileManager.default.homeDirectoryForCurrentUser
 
@@ -92,7 +121,12 @@ final class Controller: ObservableObject {
         }
     }
 
-    /// When on, every prompt takes you to Instagram, even if you had come back
+    /// Where to scroll.
+    @Published var site: Site {
+        didSet { UserDefaults.standard.set(site.rawValue, forKey: "site") }
+    }
+
+    /// When on, every prompt takes you back to scrolling, even if you had come back
     /// while an earlier prompt was still running.
     @Published var reopenEveryPrompt: Bool {
         didSet { UserDefaults.standard.set(reopenEveryPrompt, forKey: "reopenEveryPrompt") }
@@ -100,8 +134,10 @@ final class Controller: ObservableObject {
 
     /// Tools the user has switched off.
     @Published private(set) var disabledTools: Set<Tool> = []
-    /// The tool Instagram is currently open for, if any.
+    /// The tool we are scrolling for, if any.
     @Published private(set) var scrollingFor: Tool?
+    /// The site that was opened, so switching sites mid-scroll still closes it.
+    private var openedSite: Site = .instagram
     let installedTools: Set<Tool>
 
     private let dir = home.appendingPathComponent(".vibescroll", isDirectory: true)
@@ -110,7 +146,6 @@ final class Controller: ObservableObject {
 
     private var sessions: [String: SessionState] = [:]
     private var returnAppURL: URL?
-    private var lastOpened = Date.distantPast
     private var offset: UInt64 = 0
     private var timer: Timer?
     private let scriptQueue = DispatchQueue(label: "vibescroll.applescript")
@@ -121,6 +156,7 @@ final class Controller: ObservableObject {
         UserDefaults.standard.register(defaults: ["enabled": true, "reopenEveryPrompt": true])
         enabled = UserDefaults.standard.bool(forKey: "enabled")
         reopenEveryPrompt = UserDefaults.standard.bool(forKey: "reopenEveryPrompt")
+        site = Site(rawValue: UserDefaults.standard.string(forKey: "site") ?? "") ?? .instagram
         installedTools = Set(Tool.allCases.filter(\.isInstalled))
         disabledTools = Set(Tool.allCases.filter {
             UserDefaults.standard.object(forKey: $0.defaultsKey) as? Bool == false
@@ -232,12 +268,12 @@ final class Controller: ObservableObject {
         switch event {
         case "start":
             sessions[key] = .running
-            openInstagram(for: tool, evenIfAlreadyOpen: reopenEveryPrompt)
+            openSite(for: tool, evenIfAlreadyOpen: reopenEveryPrompt)
         case "resume":
             // Only reopen if this session was the one waiting on the user.
             if sessions[key] == .waiting {
                 sessions[key] = .running
-                openInstagram(for: tool, evenIfAlreadyOpen: false)
+                openSite(for: tool, evenIfAlreadyOpen: false)
             }
         case "pause":
             if sessions[key] == .running {
@@ -255,10 +291,11 @@ final class Controller: ObservableObject {
 
     // MARK: Browser
 
-    private var browserURL: URL? { NSWorkspace.shared.urlForApplication(toOpen: instagramURL) }
+    /// The default browser: whatever opens https links.
+    private var browserURL: URL? { NSWorkspace.shared.urlForApplication(toOpen: Site.instagram.url) }
     private var browserID: String? { browserURL.flatMap { Bundle(url: $0)?.bundleIdentifier } }
 
-    private func openInstagram(for tool: Tool, evenIfAlreadyOpen: Bool) {
+    private func openSite(for tool: Tool, evenIfAlreadyOpen: Bool) {
         if scrollingFor == nil {
             if let front = NSWorkspace.shared.frontmostApplication,
                front.bundleIdentifier != browserID,
@@ -267,28 +304,28 @@ final class Controller: ObservableObject {
                 returnAppURL = url
             }
             scrollingFor = tool
-            lastOpened = Date()
-            NSWorkspace.shared.open(instagramURL)
+            openedSite = site
+            NSWorkspace.shared.open(site.url)
         } else if evenIfAlreadyOpen {
-            // Instagram was opened for an earlier prompt and the user has since
+            // A tab was opened for an earlier prompt and the user has since
             // wandered off. Bring the existing tab back rather than piling up tabs;
             // if it is gone (or the browser can't be scripted), open a new one.
             scrollingFor = tool
-            lastOpened = Date()
-            guard let browserID else { NSWorkspace.shared.open(instagramURL); return }
-            let source = Self.focusScript(browserID: browserID)
+            let site = openedSite
+            guard let browserID else { NSWorkspace.shared.open(site.url); return }
+            let source = Self.focusScript(browserID: browserID, match: site.match)
             scriptQueue.async {
                 var error: NSDictionary?
                 let result = NSAppleScript(source: source)?.executeAndReturnError(&error)
                 if error == nil, result?.booleanValue == true { return }
-                DispatchQueue.main.async { NSWorkspace.shared.open(instagramURL) }
+                DispatchQueue.main.async { NSWorkspace.shared.open(site.url) }
             }
         }
     }
 
-    /// Closes Instagram if it is open and brings the AI tool's app to the front.
+    /// Closes the scrolling tab if it is open and brings the AI tool's app to the front.
     /// `appID` is the bundle id of the app the finished prompt was running in;
-    /// without one (the toggle was switched off) this only acts if Instagram is open.
+    /// without one (the toggle was switched off) this only acts if a tab is open.
     private func closeAndReturn(to appID: String? = nil) {
         let wasOpen = scrollingFor != nil
         guard wasOpen || appID != nil else { return }
@@ -303,20 +340,24 @@ final class Controller: ObservableObject {
             ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: claudeDesktopBundleID)
         if let target {
             Self.activate(target)
-            // If the browser was sent for only a moment ago, it may still be on
-            // its way to the front and would land on top of us. Insist.
-            if Date().timeIntervalSince(lastOpened) < 3 {
-                for delay in [1.0, 2.5] {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                        guard let self, self.scrollingFor == nil else { return }
-                        Self.activate(target)
-                    }
+            // macOS does not always let a background app hand focus over on the
+            // first try, and the browser can pop back up while a tab closes or
+            // a just-opened page finishes loading. Keep nudging for a few
+            // seconds, but only while the browser is still the app in front, so
+            // anyone who has already moved on to something else is left alone.
+            for delay in [0.5, 1.2, 2.5, 4.0] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    guard let self, self.scrollingFor == nil,
+                          let browserID,
+                          NSWorkspace.shared.frontmostApplication?.bundleIdentifier == browserID
+                    else { return }
+                    Self.activate(target)
                 }
             }
         }
 
         guard wasOpen, let browserID else { return }
-        closeTabs(browserID: browserID, attemptsLeft: 3, thenActivate: target)
+        closeTabs(site: openedSite, browserID: browserID, attemptsLeft: 3, thenActivate: target)
     }
 
     private static func activate(_ app: URL) {
@@ -325,37 +366,41 @@ final class Controller: ObservableObject {
         NSWorkspace.shared.openApplication(at: app, configuration: config)
     }
 
-    /// Closes every Instagram tab. If none is found the tab may simply not have
+    /// Closes every tab of `site`. If none is found the tab may simply not have
     /// loaded yet (a prompt that finished in under a second), so try again
-    /// shortly, unless Instagram has been reopened for a new prompt meanwhile.
+    /// shortly, unless it has been reopened for a new prompt meanwhile.
     ///
     /// The browser can also steal focus back after we return: its launch may
-    /// still be in flight, or an earlier "bring Instagram forward" script may
+    /// still be in flight, or an earlier "bring the tab forward" script may
     /// still be running. Scripts run one at a time, so re-activating `target`
     /// after each close attempt lands after all of that.
-    private func closeTabs(browserID: String, attemptsLeft: Int, thenActivate target: URL?) {
-        let source = Self.closeScript(browserID: browserID)
+    private func closeTabs(site: Site, browserID: String, attemptsLeft: Int, thenActivate target: URL?) {
+        let source = Self.closeScript(browserID: browserID, match: site.match)
         scriptQueue.async { [weak self] in
             var error: NSDictionary?
             let result = NSAppleScript(source: source)?.executeAndReturnError(&error)
             if let error { note("close tab failed: \(error)") }
             let closed = result?.int32Value ?? 0
-            note("closed \(closed) Instagram tab(s)")
+            note("closed \(closed) \(site.name) tab(s)")
             DispatchQueue.main.async {
                 guard let self, self.scrollingFor == nil else { return }
-                if let target { Self.activate(target) }
+                // Only if the browser came back to the front meanwhile.
+                if let target,
+                   NSWorkspace.shared.frontmostApplication?.bundleIdentifier == browserID {
+                    Self.activate(target)
+                }
                 guard error == nil, closed == 0, attemptsLeft > 1 else { return }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
                     guard self.scrollingFor == nil else { return }
-                    self.closeTabs(browserID: browserID, attemptsLeft: attemptsLeft - 1, thenActivate: target)
+                    self.closeTabs(site: site, browserID: browserID, attemptsLeft: attemptsLeft - 1, thenActivate: target)
                 }
             }
         }
     }
 
-    /// Selects an existing Instagram tab and brings the browser forward.
+    /// Selects an existing tab whose URL contains `match` and brings the browser forward.
     /// Returns true if a tab was found.
-    private static func focusScript(browserID: String) -> String {
+    private static func focusScript(browserID: String, match: String) -> String {
         let select = browserID == "com.apple.Safari"
             ? "set current tab of w to tab i of w"
             : "set active tab index of w to i"
@@ -368,7 +413,7 @@ final class Controller: ObservableObject {
                 try
                     set urls to (URL of every tab of w)
                     repeat with i from 1 to (count of urls)
-                        if (item i of urls) contains "instagram.com" then
+                        if (item i of urls) contains "\(match)" then
                             \(select)
                             set index of w to 1
                             activate
@@ -383,7 +428,7 @@ final class Controller: ObservableObject {
     }
 
     /// Returns the number of tabs it closed.
-    private static func closeScript(browserID: String) -> String {
+    private static func closeScript(browserID: String, match: String) -> String {
         // Safari and Chromium-family browsers (Chrome, Brave, Edge, Arc, ...)
         // share this tab model. Other browsers just fail quietly.
         """
@@ -392,7 +437,7 @@ final class Controller: ObservableObject {
             tell application id "\(browserID)"
                 repeat with w in (every window)
                     try
-                        set matches to (every tab of w whose URL contains "instagram.com")
+                        set matches to (every tab of w whose URL contains "\(match)")
                         set closed to closed + (count of matches)
                         repeat with t in matches
                             close t
@@ -664,18 +709,36 @@ struct Panel: View {
 
             Divider()
 
+            HStack {
+                Text("Scroll on").font(.system(size: 12))
+                Spacer()
+                Picker("Scroll on", selection: $controller.site) {
+                    ForEach(Site.allCases) { Text($0.name).tag($0) }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+                .fixedSize()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .disabled(!controller.enabled)
+            .opacity(controller.enabled ? 1 : 0.5)
+
+            Divider()
+
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
-                    Text("Every prompt opens Instagram").font(.system(size: 12))
+                    Text("Every prompt opens \(controller.site.name)").font(.system(size: 12))
                     Spacer()
-                    Toggle("Every prompt opens Instagram", isOn: $controller.reopenEveryPrompt)
+                    Toggle("Every prompt reopens the scroll", isOn: $controller.reopenEveryPrompt)
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .controlSize(.mini)
                         .tint(brand)
                 }
                 Text(controller.reopenEveryPrompt
-                     ? "If you come back early and send another prompt, you go to Instagram again."
+                     ? "If you come back early and send another prompt, you go to \(controller.site.name) again."
                      : "If you come back early and send another prompt, you stay where you are.")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)

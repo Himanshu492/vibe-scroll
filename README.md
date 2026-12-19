@@ -1,8 +1,8 @@
 # vibe scroll
 
-your ai is thinking. you were going to open instagram anyway.
+your ai is thinking. you were going to open instagram anyway. or youtube. we don't judge.
 
-a mac menu bar app that opens instagram while your prompt runs, then closes it and drags you back the second the ai is done or needs you.
+a mac menu bar app that opens instagram or youtube shorts while your prompt runs, then closes it and drags you back the second the ai is done or needs you.
 
 ```bash
 curl -fsSL https://github.com/Himanshu492/vibe-scroll/raw/main/install.sh | bash
@@ -25,18 +25,20 @@ each one gets its own switch. regular chat apps and websites (chatgpt, claude, g
 
 | the ai is | you get |
 | --- | --- |
-| working | instagram |
+| working | instagram or youtube shorts |
 | asking for permission or asking a question | dragged back |
-| working again after you answer | instagram again |
+| working again after you answer | back to scrolling |
 | done | dragged back, tab closed |
 
 "back" means the app the prompt was running in. yes, even if you wandered off somewhere else.
 
-## the one setting
+## settings
 
-**every prompt opens instagram.** a prompt is still running, you came back early, you send another one.
+**scroll on.** instagram or youtube. youtube opens shorts, because of course it does.
 
-- on: back to instagram you go.
+**every prompt opens it.** a prompt is still running, you came back early, you send another one.
+
+- on: back to scrolling you go.
 - off: you stay put. for people with some self control.
 
 ## you need
@@ -53,7 +55,8 @@ each one gets its own switch. regular chat apps and websites (chatgpt, claude, g
 
 ## fine print
 
-- it closes every instagram tab, not just the one it opened.
+- on instagram it closes every instagram tab, not just the one it opened.
+- on youtube it only closes shorts tabs. your 3 hour video essay is safe. tap out of shorts into a normal video and it stays open too.
 - subagents are ignored. so are headless runs like `claude -p`.
 - several chats running at once: whichever finishes or needs you first pulls you back.
 - off means off. the hooks stay installed and do nothing.

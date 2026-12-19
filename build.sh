@@ -17,7 +17,7 @@ rm build/VibeScroll-arm64 build/VibeScroll-x86_64
 codesign --force --sign - "$APP"
 
 rm -f dist/VibeScroll.zip
-ditto -c -k --keepParent "$APP" dist/VibeScroll.zip
+ditto -c -k --norsrc --noextattr --keepParent "$APP" dist/VibeScroll.zip
 echo "Built $APP and dist/VibeScroll.zip"
 
 if [ "${1:-}" = "--install" ]; then
